@@ -1,0 +1,58 @@
+name: Generate Video
+
+on:
+  workflow_dispatch:
+
+jobs:
+  create-video:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Create Video via Magic Hour
+        run: |
+          RESPONSE=$(curl -sS -X POST "https://api.magichour.ai/v1/image-to-video" \
+            -H "Authorization: Bearer ${{ secrets.MAGIC_HOUR_API_KEY }}" \
+            -H "Content-Type: application/json" \
+            -d '{
+              "name": "My Video",
+              "end_seconds": 5,
+              "style": {
+                "prompt": "a bald man with glasses in a black vest speaking in parliament"
+              },
+              "assets": {
+                "image_file_path": "https://raw.githubusercontent.com/sumanghosh8902-sys/My-video/main/deepseek_20261220_8ddf30.png"
+              }
+            }')
+
+          echo "Response: $RESPONSE"
+          PROJECT_ID=$(echo "$RESPONSE" | jq -r '.id')
+
+          if [ "$PROJECT_ID" == "null" ] || [ -z "$PROJECT_ID" ]; then
+            echo "Error: Project ID পাওয়া যায়নি। উপরের Response দেখুন।"
+            exit 1
+          fi
+
+          for i in $(seq 1 60); do
+            sleep 10
+            STATUS_RES=$(curl -sS "https://api.magichour.ai/v1/video-projects/$PROJECT_ID" \
+              -H "Authorization: Bearer ${{ secrets.MAGIC_HOUR_API_KEY }}")
+            STATUS=$(echo "$STATUS_RES" | jq -r '.status')
+            echo "Status: $STATUS"
+
+            if [ "$STATUS" == "complete" ]; then
+              VIDEO_URL=$(echo "$STATUS_RES" | jq -r '.downloads[0].url')
+              curl -sS -L -o output.mp4 "$VIDEO_URL"
+              break
+            elif [ "$STATUS" == "error" ]; then
+              echo "ভিডিও তৈরি ব্যর্থ হয়েছে"
+              exit 1
+            fi
+          done
+
+      - name: Upload Video
+        uses: actions/upload-artifact@v4
+        with:
+          name: generated-video
+          path: output.mp4
