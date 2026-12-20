@@ -10,46 +10,114 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Create Video via Magic Hour
+      - name: Install Tools
         run: |
-          RESPONSE=$(curl -sS -X POST "https://api.magichour.ai/v1/image-to-video" \
-            -H "Authorization: Bearer ${{ secrets.MAGIC_HOUR_API_KEY }}" \
-            -H "Content-Type: application/json" \
-            -d '{
-              "name": "My Video",
-              "end_seconds": 5,
-              "style": {
-                "prompt": "a bald man with glasses in a black vest speaking in parliament"
-              },
-              "assets": {
-                "image_file_path": "https://raw.githubusercontent.com/sumanghosh8902-sys/My-video/main/deepseek_20261220_8ddf30.png"
-              }
-            }')
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          pip install --quiet numpy opencv-python-headless edge-tts
 
-          echo "Response: $RESPONSE"
-          PROJECT_ID=$(echo "$RESPONSE" | jq -r '.id')
+      - name: Create Free TTS Audio (Optional)
+        run: |
+          edge-tts --voice hi-IN-MadhurNeural \
+            --text "माननीय अध्यक्ष महोदय, आज हम इस महत्वपूर्ण विषय पर विस्तार से चर्चा करेंगे।" \
+            --write-media speech.mp3 || true
 
-          if [ "$PROJECT_ID" == "null" ] || [ -z "$PROJECT_ID" ]; then
-            echo "Error: Project ID পাওয়া যায়নি। উপরের Response দেখুন।"
-            exit 1
+      - name: Create 2D Animated Video (No API Key)
+        run: |
+          python3 - << 'EOF'
+          import cv2, numpy as np, math, subprocess
+
+          img = cv2.imread("deepseek_20261220_8ddf30.png")
+          if img is None:
+              raise FileNotFoundError("Image not found!")
+
+          W, H = 1280, 720
+          ih, iw = img.shape[:2]
+          scale = max(W / iw, H / ih)
+          nw, nh = int(iw * scale), int(ih * scale)
+          img = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_CUBIC)
+          x0 = (nw - W) // 2
+          y0 = (nh - H) // 2
+          base = img[y0:y0+H, x0:x0+W]
+
+          fps = 25
+          duration = 6
+          total_frames = fps * duration
+
+          yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+
+          def mask(cx, cy, rx, ry):
+              return np.exp(-(((xx - cx * W) / (rx * W)) ** 2 + ((yy - cy * H) / (ry * H)) ** 2)).astype(np.float32)
+
+          m_head  = mask(0.50, 0.36, 0.08, 0.11)
+          m_mouth = mask(0.505, 0.425, 0.035, 0.03)
+          m_hand  = mask(0.29, 0.50, 0.075, 0.095)
+          m_torso = mask(0.50, 0.62, 0.14, 0.18)
+
+          cmd = [
+              "ffmpeg", "-y", "-f", "rawvideo", "-vcodec", "rawvideo",
+              "-pix_fmt", "bgr24", "-s", f"{W}x{H}", "-r", str(fps), "-i", "-",
+              "-c:v", "libx264", "-crf", "19", "-preset", "medium", "-pix_fmt", "yuv420p",
+              "video_only.mp4"
+          ]
+          pipe = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+
+          for f in range(total_frames):
+              t = f / fps
+              phase = 2.0 * math.pi * t / duration
+
+              dx = np.zeros((H, W), dtype=np.float32)
+              dy = np.zeros((H, W), dtype=np.float32)
+
+              hand_wave = math.sin(2.0 * math.pi * 2.2 * t)
+              dx += m_hand * (14.0 * hand_wave)
+              dy += m_hand * (24.0 * math.cos(2.0 * math.pi * 2.2 * t))
+
+              dx += m_head * (6.0 * math.sin(phase * 1.5))
+              dy += m_head * (8.0 * math.sin(phase * 2.0))
+
+              talk = abs(math.sin(2.0 * math.pi * 3.2 * t)) * (0.6 + 0.4 * math.sin(phase * 2.0))
+              jaw_weight = np.clip((yy - 0.42 * H) / (0.05 * H), 0.0, 1.0).astype(np.float32)
+              dy += m_mouth * jaw_weight * (18.0 * talk)
+
+              dy += m_torso * (3.5 * math.sin(phase * 2.0))
+
+              map_x = xx + dx
+              map_y = yy + dy
+              frame = cv2.remap(base, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+              zoom = 1.0 + 0.09 * (t / duration)
+              sw_x = 5.0 * math.sin(phase)
+              sw_y = 3.0 * math.cos(phase)
+              M = np.array([
+                  [zoom, 0, (1 - zoom) * W / 2 + sw_x],
+                  [0, zoom, (1 - zoom) * H / 2 + sw_y]
+              ], dtype=np.float32)
+              frame = cv2.warpAffine(frame, M, (W, H), borderMode=cv2.BORDER_REPLICATE)
+
+              flicker = 1.0 + 0.018 * math.sin(phase * 3.0)
+              frame = np.clip(frame.astype(np.float32) * flicker, 0, 255).astype(np.uint8)
+
+              dist = np.sqrt(((xx - W/2)/(W/2))**2 + ((yy - H/2)/(H/2))**2)
+              vig = np.clip(1.0 - 0.25 * (dist ** 2.2), 0.72, 1.0)[..., None]
+              frame = np.clip(frame * vig, 0, 255).astype(np.uint8)
+
+              pipe.stdin.write(frame.tobytes())
+
+          pipe.stdin.close()
+          pipe.wait()
+          print("2D animation video generated: video_only.mp4")
+          EOF
+
+      - name: Merge Audio & Finalize Video
+        run: |
+          if [ -f speech.mp3 ]; then
+            ffmpeg -y -i video_only.mp4 -i speech.mp3 \
+              -filter_complex "[1:a]apad=whole_dur=6[a]" \
+              -map 0:v -map "[a]" -c:v copy -c:a aac -b:a 128k -t 6 output.mp4
+          else
+            ffmpeg -y -i video_only.mp4 -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=44100 \
+              -c:v copy -c:a aac -b:a 128k -t 6 output.mp4
           fi
-
-          for i in $(seq 1 60); do
-            sleep 10
-            STATUS_RES=$(curl -sS "https://api.magichour.ai/v1/video-projects/$PROJECT_ID" \
-              -H "Authorization: Bearer ${{ secrets.MAGIC_HOUR_API_KEY }}")
-            STATUS=$(echo "$STATUS_RES" | jq -r '.status')
-            echo "Status: $STATUS"
-
-            if [ "$STATUS" == "complete" ]; then
-              VIDEO_URL=$(echo "$STATUS_RES" | jq -r '.downloads[0].url')
-              curl -sS -L -o output.mp4 "$VIDEO_URL"
-              break
-            elif [ "$STATUS" == "error" ]; then
-              echo "ভিডিও তৈরি ব্যর্থ হয়েছে"
-              exit 1
-            fi
-          done
 
       - name: Upload Video
         uses: actions/upload-artifact@v4
